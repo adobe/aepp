@@ -23,6 +23,10 @@ from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 from pathlib import Path
 from functools import wraps
+import threading
+
+# Serialises token retrieval so concurrent clients share one login
+_TOKEN_LOCK = threading.RLock()
 
 @dataclass
 class TokenInfo:
@@ -104,6 +108,7 @@ class AdobeRequest:
         self.logger = logger
         self.retry = max(retry, config.get("retry", 0))
         self.token = None
+        self._sourceConfig = config  # live config dict; token is written back so other clients reuse it
         self.config = deepcopy(config)
         requests.packages.urllib3.disable_warnings()
         # Initialize a session with retry logic
@@ -117,43 +122,58 @@ class AdobeRequest:
         adapter = HTTPAdapter(max_retries=retry_strategy)
         self.session.mount("https://", adapter)
         self.session.mount("http://", adapter)
-        if kwargs.get('origin') != "edge-no-auth": ## Config can be None for Edge Server Side
-            if self.config["environment"] == "support":
-                self.connectionType = 'support'
-                if self.config["token"] != "":
-                    self.token = self.config["token"]
-            if self.config["token"] == "" or time.time() > self.config["date_limit"]:
-                if self.config["scopes"] is not None:
-                    self.connectionType = 'oauthV2'
-                    self.config['connectionType'] = self.connectionType
-                    token_info = self.get_oauth_token_and_expiry_for_config(
-                        config=self.config,
-                        verbose=verbose
-                    )
-                else:
-                    if self.config['environment'] != "support":
-                        self.connectionType = 'oauthV1'
+        with _TOKEN_LOCK:
+            if kwargs.get('origin') != "edge-no-auth": ## Config can be None for Edge Server Side
+                self._syncFromSource()
+                if self.config["environment"] == "support":
+                    self.connectionType = 'support'
+                    if self.config["token"] != "":
+                        self.token = self.config["token"]
+                if self.config["token"] == "" or time.time() > self.config["date_limit"]:
+                    if self.config["scopes"] is not None:
+                        self.connectionType = 'oauthV2'
                         self.config['connectionType'] = self.connectionType
                         token_info = self.get_oauth_token_and_expiry_for_config(
                             config=self.config,
                             verbose=verbose
                         )
                     else:
-                        self.connectionType = 'support'
-                        self.config['connectionType'] = self.connectionType
-                        self.token = self.config["token"]
-                self.token = token_info.token
-                self.config["token"] = self.token
-                self.config["date_limit"] = (time.time() + token_info.expiry - 500)
-                self.header.update({"Authorization": f"Bearer {self.token}"})
-            else:
-                self.token = self.config["token"]
-                self.header.update({"Authorization": f"Bearer {self.token}"})
-                self.header.update({"x-sandbox-name": self.config['sandbox']})
-                self.connectionType = self.config['connectionType']
-            # x-sandbox-id is required when using non-user token, but forbidden for user token
-            if self.connectionType == 'oauthV1' and "x-sandbox-id" not in self.header:
-                self.update_sandbox_id(self.config["sandbox"])
+                        if self.config['environment'] != "support":
+                            self.connectionType = 'oauthV1'
+                            self.config['connectionType'] = self.connectionType
+                            token_info = self.get_oauth_token_and_expiry_for_config(
+                                config=self.config,
+                                verbose=verbose
+                            )
+                        else:
+                            self.connectionType = 'support'
+                            self.config['connectionType'] = self.connectionType
+                            self.token = self.config["token"]
+                    self.token = token_info.token
+                    self.config["token"] = self.token
+                    self.config["date_limit"] = (time.time() + token_info.expiry - 500)
+                    self._shareToken()
+                    self.header.update({"Authorization": f"Bearer {self.token}"})
+                else:
+                    self.token = self.config["token"]
+                    self.header.update({"Authorization": f"Bearer {self.token}"})
+                    self.header.update({"x-sandbox-name": self.config['sandbox']})
+                    self.connectionType = self.config['connectionType']
+                # x-sandbox-id is required when using non-user token, but forbidden for user token
+                if self.connectionType == 'oauthV1' and "x-sandbox-id" not in self.header:
+                    self.update_sandbox_id(self.config["sandbox"])
+
+    def _syncFromSource(self) -> None:
+        """Adopt a token published to the caller's config by another client."""
+        for key in ("token", "date_limit", "connectionType"):
+            if key in self._sourceConfig:
+                self.config[key] = self._sourceConfig[key]
+
+    def _shareToken(self) -> None:
+        """Publish token, expiry and connection type to the caller's config so later clients reuse them."""
+        for key in ("token", "date_limit", "connectionType"):
+            if key in self.config:
+                self._sourceConfig[key] = self.config[key]
 
     def _find_path(self, path: str) -> Optional[Path]:
         """Checks if the file denoted by the specified `path` exists and returns the Path object
@@ -264,9 +284,14 @@ class AdobeRequest:
         """
         Checking if the token is still valid
         """
-        now = time.time()
-        if self.config is not None:
-            if now > self.config["date_limit"]:
+        if self.config is not None and time.time() > self.config["date_limit"]:
+            with _TOKEN_LOCK:
+                self._syncFromSource()
+                if time.time() <= self.config["date_limit"]:
+                    # another client already refreshed the token
+                    self.token = self.config["token"]
+                    self.header.update({"Authorization": f"Bearer {self.token}"})
+                    return
                 if self.loggingEnabled:
                     self.logger.warning("token expired. Trying to retrieve a new token")
                 if self.connectionType == 'oauthV1' or self.connectionType == 'oauthV2':
@@ -277,6 +302,7 @@ class AdobeRequest:
                     self.logger.info("new token retrieved : {self.token}")
                 self.header.update({"Authorization": f"Bearer {self.token}"})
                 self.config["date_limit"] = (time.time() + token_with_expiry.expiry - 500)
+                self._shareToken()
 
     def updateSandbox(self, sandbox: str) -> None:
         """
