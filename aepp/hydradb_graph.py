@@ -92,7 +92,9 @@ class HydraDBClient:
             raise ValueError("expected a server origin")
         if not token or not isinstance(token, str) or not token.isascii() or any(ord(c) <= 32 or ord(c) >= 127 for c in token):
             raise ValueError("invalid token")
-        self.url = origin.rstrip("/") + "/v1/graphs/" + _scope(graph) + "/query"
+        if not isinstance(graph, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", graph):
+            raise ValueError("invalid graph name")
+        self.url = origin.rstrip("/") + "/v1/graphs/" + graph + "/query"
         self.cell = _scope(cell)
         self.headers = {"Authorization": "Bearer " + token,
                         "X-Graph-Namespace": _scope(namespace)}
