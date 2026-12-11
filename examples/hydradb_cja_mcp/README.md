@@ -44,5 +44,7 @@ access and obtain explicit consent before sending identifiers. Never infer
 causation from the graph. Missing mapping, unavailable service or stale
 evidence must not prevent a CJA-only investigation.
 
-Live MCP and HydraDB execution remain unverified; this is a reference
-implementation, not a production deployment.
+The server accepts MCP Python SDK 1.x and 2.x. It was exercised over stdio with
+SDK 2.3.0 against `ghcr.io/hydra-db/hydradb` v0.5.0: the tool is listed, a
+configured lookup returns the evidence above and a mismatched organization is
+refused. This remains a reference implementation, not a production deployment.

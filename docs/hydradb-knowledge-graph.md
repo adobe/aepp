@@ -62,6 +62,21 @@ production deployment.
 python -m unittest discover -s tests -p test_hydradb_graph.py
 ```
 
-Unit tests use a scripted transport, not a real database. Live HydraDB validation,
-full AEPP regression tests, authenticated Adobe crawl validation and benchmarks
-are required before broader adoption. No claims of live testing are made here.
+Unit tests use a scripted transport. Four further tests run the same code against
+a running HydraDB and are skipped unless the five variables above and
+`HYDRADB_DISPOSABLE=yes` are set:
+
+```bash
+HYDRADB_URL=http://127.0.0.1:8443 HYDRADB_TOKEN=local-development-token-32-bytes \
+HYDRADB_NAMESPACE=default HYDRADB_GRAPH=default HYDRADB_CELL=cell-0 HYDRADB_DISPOSABLE=yes \
+python -m unittest discover -s tests -p test_hydradb_graph.py
+```
+
+Those values match the single-node `docker run` recipe in the
+[HydraDB README](https://github.com/hydra-db/hydradb#readme). The live tests
+write synthetic vertices and do not delete them, so point them at a disposable
+graph only. They passed against `ghcr.io/hydra-db/hydradb` v0.5.0 with the
+default `legacy` Cypher engine, covering ingest, replay, a 512-triple snapshot,
+comparison, impact traversal, a rejected token and the CJA evidence lookup.
+A deployed TLS endpoint, multi-node clusters, the full AEPP regression suite,
+an authenticated Adobe crawl and benchmarks have not been validated.

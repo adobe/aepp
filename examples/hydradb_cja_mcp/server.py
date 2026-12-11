@@ -48,9 +48,16 @@ class EvidenceService:
                 "interpretation": result["interpretation"]}
 
 
-def main():
-    from mcp.server.fastmcp import FastMCP
+def _server_class():
+    try:  # MCP Python SDK 2.x
+        from mcp.server.mcpserver import MCPServer
+        return MCPServer
+    except ImportError:  # MCP Python SDK 1.x
+        from mcp.server.fastmcp import FastMCP
+        return FastMCP
 
+
+def main():
     if os.environ.get("HYDRADB_CJA_SYNTHETIC_ONLY") != "yes":
         raise RuntimeError("explicit synthetic-only opt-in required")
     path = Path(os.environ["HYDRADB_CJA_CONFIG"])
@@ -63,7 +70,7 @@ def main():
                            os.environ["HYDRADB_NAMESPACE"], os.environ["HYDRADB_GRAPH"],
                            os.environ["HYDRADB_CELL"])
     service = EvidenceService(HydraDBGraphStore(client, config["organization"], config["sandbox"]), config)
-    server = FastMCP("HydraDB CJA evidence reference")
+    server = _server_class()("HydraDB CJA evidence reference")
 
     @server.tool()
     def graph_get_evidence(organization: str, data_view_id: str,

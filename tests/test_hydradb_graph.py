@@ -1,5 +1,8 @@
 """Unit tests for the optional AEPP projection (no Adobe credentials required)."""
+import importlib.util
+import os
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 from rdflib import Graph, URIRef, Literal
@@ -93,6 +96,67 @@ class ProjectionTests(unittest.TestCase):
     def test_insecure_origin(self):
         with self.assertRaises(ValueError):
             HydraDBClient("http://example.org", "token", "ns", "graph", "cell")
+
+
+LIVE_ENV = ("HYDRADB_URL", "HYDRADB_TOKEN", "HYDRADB_NAMESPACE", "HYDRADB_GRAPH", "HYDRADB_CELL")
+LIVE = os.environ.get("HYDRADB_DISPOSABLE") == "yes" and all(os.environ.get(k) for k in LIVE_ENV)
+
+
+@unittest.skipUnless(LIVE, "set the HydraDB variables and HYDRADB_DISPOSABLE=yes to run against a live graph")
+class LiveHydraDBTests(unittest.TestCase):
+    """Round trips against a running HydraDB; writes synthetic vertices that are not removed."""
+
+    def store(self, organization="live-test-org"):
+        client = HydraDBClient(*(os.environ[k] for k in LIVE_ENV))
+        return HydraDBGraphStore(client, organization, "dev")
+
+    def test_ingest_replay_compare_and_impact(self):
+        store, graph = self.store(), fixture()
+        first = store.ingest(graph, allow_export=True, complete=True, include_labels=True)
+        self.assertEqual(first, store.ingest(graph, allow_export=True, complete=True, include_labels=True))
+        # A new client has no bookmark and must still read the completed snapshot.
+        reader = self.store()
+        self.assertEqual(reader.load(first), project(graph, "dev", include_labels=True))
+        self.assertEqual([r["resource_uri"] for r in reader.impact(first, str(SCHEMA))["affected"]],
+                         [str(DATASET), str(FLOW)])
+        graph.remove((FLOW, None, None))
+        second = store.ingest(graph, allow_export=True, complete=True, include_labels=True)
+        diff = reader.compare(first, second)
+        self.assertEqual((len(diff["added"]), len(diff["removed"])), (0, 1))
+        with self.assertRaises(HydraDBError):
+            self.store("live-test-other").load(first)
+
+    def test_full_snapshot_budget(self):
+        graph = Graph()
+        for i in range(512):
+            graph.add((URIRef(f"urn:example:dataset:{i}"), URIRef(BASE + "xdm/implements"),
+                       URIRef(f"urn:example:schema:{i % 7}")))
+        store = self.store()
+        snapshot = store.ingest(graph, allow_export=True, complete=True)
+        self.assertEqual(len(self.store().load(snapshot)), 512)
+
+    def test_rejected_credentials(self):
+        env = dict(os.environ, HYDRADB_TOKEN="rejected-" + "x" * 32)
+        store = HydraDBGraphStore(HydraDBClient(*(env[k] for k in LIVE_ENV)), "live-test-org", "dev")
+        with self.assertRaises(HydraDBError):
+            store.ingest(fixture(), allow_export=True, complete=True)
+
+    def test_cja_evidence_service(self):
+        path = Path(__file__).resolve().parents[1] / "examples" / "hydradb_cja_mcp" / "server.py"
+        spec = importlib.util.spec_from_file_location("hydradb_cja_mcp_server", path)
+        server = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(server)
+        store = self.store()
+        snapshot = store.ingest(fixture(), allow_export=True, complete=True)
+        service = server.EvidenceService(self.store(), {
+            "organization": "live-test-org", "sandbox": "dev", "data_view_id": "synthetic-view",
+            "snapshot": snapshot, "captured_at": "2026-12-01T00:00:00Z",
+            "metric_resources": {"synthetic-conversion": str(SCHEMA)}})
+        result = service.lookup("live-test-org", "synthetic-view", "synthetic-conversion")
+        self.assertEqual([r["resource_uri"] for r in result["affected"]], [str(DATASET), str(FLOW)])
+        self.assertEqual((result["snapshot"], result["read_only"], result["truncated"]), (snapshot, True, False))
+        with self.assertRaises(PermissionError):
+            service.lookup("other-org", "synthetic-view", "synthetic-conversion")
 
 
 if __name__ == "__main__":
