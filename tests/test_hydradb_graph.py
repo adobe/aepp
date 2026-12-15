@@ -8,7 +8,7 @@ from unittest.mock import patch
 from rdflib import Graph, URIRef, Literal
 from rdflib.namespace import RDF, RDFS
 
-from aepp.hydradb_graph import project, impact_report, HydraDBGraphStore, HydraDBError, HydraDBClient
+from aepp.hydradb_graph import compare_graphs, graph_impact, project, impact_report, HydraDBGraphStore, HydraDBError, HydraDBClient
 
 BASE = "https://sandbox/dev/"
 SCHEMA = URIRef("urn:example:schema")
@@ -58,6 +58,20 @@ class ProjectionTests(unittest.TestCase):
         result = impact_report(rows, "dev", "test", str(SCHEMA), max_depth=2)
         self.assertEqual([r["resource_uri"] for r in result["affected"]], [str(DATASET), str(FLOW)])
         self.assertEqual(len(impact_report(rows, "dev", "test", str(SCHEMA), max_depth=1)["affected"]), 1)
+
+    def test_local_diff_and_impact_match_the_store(self):
+        before, after = fixture(), fixture()
+        after.remove((FLOW, None, None))
+        store = HydraDBGraphStore(ScriptedGraph(), "org", "dev")
+        first = store.ingest(before, allow_export=True, complete=True)
+        second = store.ingest(after, allow_export=True, complete=True)
+        stored, local = store.compare(first, second), compare_graphs(before, after, "dev")
+        self.assertEqual((local["added"], local["removed"]), (stored["added"], stored["removed"]))
+        self.assertEqual(len(local["removed"]), 1)
+        self.assertEqual(graph_impact(before, "dev", str(SCHEMA))["affected"],
+                         store.impact(first, str(SCHEMA))["affected"])
+        self.assertEqual([r["resource_uri"] for r in graph_impact(after, "dev", str(SCHEMA))["affected"]],
+                         [str(DATASET)])
 
     def test_snapshot_replay_and_diff(self):
         client = ScriptedGraph()

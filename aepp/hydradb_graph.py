@@ -1,7 +1,9 @@
-"""Optional, bounded HydraDB projection of AEPP RDF metadata.
+"""Dependency diff and impact reports over AEPP RDF metadata.
 
-RDFLib remains the source of truth. Use a dedicated graph and a single writer.
-No Adobe API calls or credentials are handled here.
+compare_graphs and graph_impact work on RDFLib graphs alone. HydraDBGraphStore
+optionally persists the same projection in HydraDB; use a dedicated graph and a
+single writer. RDFLib remains the source of truth. No Adobe API calls or
+credentials are handled here.
 """
 import hashlib
 import json
@@ -275,3 +277,16 @@ def impact_report(records, sandbox, snapshot, resource_uri, *, max_depth=3):
     return {"snapshot": snapshot, "sandbox": sandbox, "resource_uri": resource_uri,
             "max_depth": max_depth, "affected": affected,
             "interpretation": "Potential dependencies in the selected projection, not predicted failures."}
+
+
+def compare_graphs(before, after, sandbox, *, include_labels=False):
+    """Diff the projection of two RDFLib graphs; no HydraDB involved."""
+    a, b = ({_canonical(r) for r in project(g, sandbox, include_labels=include_labels)}
+            for g in (before, after))
+    return {"added": [json.loads(r) for r in sorted(b-a)],
+            "removed": [json.loads(r) for r in sorted(a-b)]}
+
+
+def graph_impact(graph, sandbox, resource_uri, *, max_depth=3):
+    """Reverse dependency traversal of one RDFLib graph; no HydraDB involved."""
+    return impact_report(project(graph, sandbox), sandbox, None, resource_uri, max_depth=max_depth)

@@ -1,11 +1,49 @@
-# Optional HydraDB knowledge graph projection
+# Dependency diff and impact on the knowledge graph, with optional HydraDB snapshots
 
 This experimental, AI-assisted reference integration consumes the RDFLib graph
 from AEPP's existing KnowledgeGraph or a Turtle export. It does not replace RDF,
-SPARQL, visualization, or Adobe API crawling. It indexes a deliberately limited
+SPARQL, visualization, or Adobe API crawling. It reads a deliberately limited
 set of actual AEPP predicates and RDF types; labels are opt-in. Literal datatype
-and language are retained in the serialized projected statements. Blank nodes in
-selected statements are rejected, not silently rewritten.
+and language are retained. Blank nodes in selected statements are rejected, not
+silently rewritten.
+
+## Without HydraDB
+
+Comparing two crawls and listing what depends on a resource need only RDFLib,
+which AEPP already depends on:
+
+```python
+from rdflib import Graph
+from aepp.hydradb_graph import compare_graphs, graph_impact
+
+before = Graph().parse("sandbox-monday.ttl", format="turtle")
+after = Graph().parse("sandbox-friday.ttl", format="turtle")
+print(compare_graphs(before, after, "dev"))
+print(graph_impact(after, "dev", "urn:example:schema"))
+```
+
+Both accept a Graph returned by buildGraph as well. `compare_graphs` returns the
+dependency statements added and removed; `graph_impact` returns the resources
+that depend on the given one, with the statements as evidence. The same result
+can be had with SPARQL over the two graphs; these functions only fix the set of
+predicates and their direction.
+
+## What HydraDB adds, and what it costs
+
+`HydraDBGraphStore` writes the same projection to HydraDB as an immutable,
+digest-verified snapshot, so a crawl can be compared later without keeping the
+Turtle file. Nothing else in AEPP uses it, it is not imported by `aepp`, and it
+adds no dependency: it talks to the HydraDB HTTP API through `requests`.
+
+- **Compatibility.** HydraDB is pre-1.0 and its formats change between
+  releases: stores written by 0.5.0 cannot be opened by 0.6.0. Treat stored
+  snapshots as a cache that can be rebuilt from Turtle exports, and keep those
+  exports. Tested versions are listed under [Tests](#tests).
+- **Licensing.** HydraDB is under the
+  [Elastic License 2.0](https://github.com/hydra-db/hydradb/blob/main/LICENSE),
+  which restricts offering it as a hosted service. AEPP does not bundle or
+  redistribute HydraDB; whoever runs an instance must review that license for
+  their own use.
 
 ## Scope and safeguards
 
@@ -29,7 +67,7 @@ verified bounded projection, not native arbitrary Cypher or SPARQL. Limit: 512
 selected triples per snapshot, depth 1–5. Large field-level crawls may exceed it.
 Potential impact is not a prediction of failure.
 
-## Try with synthetic metadata
+## Try HydraDB snapshots with synthetic metadata
 
 ```python
 import os
@@ -75,8 +113,14 @@ python -m unittest discover -s tests -p test_hydradb_graph.py
 Those values match the single-node `docker run` recipe in the
 [HydraDB README](https://github.com/hydra-db/hydradb#readme). The live tests
 write synthetic vertices and do not delete them, so point them at a disposable
-graph only. They passed against `ghcr.io/hydra-db/hydradb` v0.5.0 with the
-default `legacy` Cypher engine, covering ingest, replay, a 512-triple snapshot,
-comparison, impact traversal, a rejected token and the CJA evidence lookup.
+graph only. They cover ingest, replay, a 512-triple snapshot, comparison,
+impact traversal, a rejected token and the CJA evidence lookup, and passed
+against `ghcr.io/hydra-db/hydradb`:
+
+- v0.6.0 with its default engine (`GRAPH_CYPHER_ENGINE=experimental`), on a
+  fresh store;
+- v0.5.0 with its default `legacy` engine.
+
+v0.6.0 with `GRAPH_CYPHER_ENGINE=legacy` has not been run.
 A deployed TLS endpoint, multi-node clusters, the full AEPP regression suite,
 an authenticated Adobe crawl and benchmarks have not been validated.
