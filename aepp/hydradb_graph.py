@@ -1,6 +1,6 @@
 """Dependency diff and impact reports over AEPP RDF metadata.
 
-compare_graphs and graph_impact work on RDFLib graphs alone. HydraDBGraphStore
+compare_graphs and graph_impact use SPARQL on RDFLib graphs alone. HydraDBGraphStore
 optionally persists the same projection in HydraDB; use a dedicated graph and a
 single writer. RDFLib remains the source of truth. No Adobe API calls or
 credentials are handled here.
@@ -12,8 +12,9 @@ from collections import deque
 from urllib.parse import urlsplit
 
 import requests
-from rdflib import Graph, Literal, URIRef
+from rdflib import Dataset, Graph, Literal, URIRef
 from rdflib.namespace import RDF, RDFS, DCTERMS
+from rdflib.plugins.sparql import prepareQuery
 
 MAX_TRIPLES = 512
 MAX_BYTES = 8 * 1024 * 1024
@@ -57,27 +58,36 @@ def dependency_predicates(sandbox):
     }.items()}
 
 
-def project(graph, sandbox, *, include_labels=False):
-    """Select supported metadata, preserving RDF term types, not a full RDF store."""
+def _record(s, p, o):
+    if not isinstance(s, URIRef) or not isinstance(o, (URIRef, Literal)):
+        raise ValueError("blank nodes are not supported in the selected projection")
+    return {"s": _text(str(s)), "p": _text(str(p)),
+            "o": _text(str(o)), "kind": "uri" if isinstance(o, URIRef) else "literal",
+            "datatype": _text(str(o.datatype)) if isinstance(o, Literal) and o.datatype else None,
+            "language": _text(o.language) if isinstance(o, Literal) and o.language else None}
+
+
+def _selected_triples(graph, sandbox, include_labels=False):
     if not isinstance(graph, Graph):
         raise TypeError("expected an RDFLib Graph")
     predicates = set(dependency_predicates(sandbox)) | {str(RDF.type)}
     if include_labels:
         predicates |= {str(RDFS.label), str(DCTERMS.title)}
-    records = []
+    count = 0
     for s, p, o in graph:
         if str(p) not in predicates:
             continue
-        if not isinstance(s, URIRef) or not isinstance(o, (URIRef, Literal)):
-            raise ValueError("blank nodes are not supported in the selected projection")
-        record = {"s": _text(str(s)), "p": _text(str(p)),
-                  "o": _text(str(o)), "kind": "uri" if isinstance(o, URIRef) else "literal",
-                  "datatype": _text(str(o.datatype)) if isinstance(o, Literal) and o.datatype else None,
-                  "language": _text(o.language) if isinstance(o, Literal) and o.language else None}
-        records.append(record)
-        if len(records) > MAX_TRIPLES:
+        record = _record(s, p, o)
+        count += 1
+        if count > MAX_TRIPLES:
             raise ValueError("projection exceeds snapshot triple budget")
-    return sorted(records, key=_canonical)
+        yield (s, p, o), record
+
+
+def project(graph, sandbox, *, include_labels=False):
+    """Select supported metadata, preserving RDF term types, not a full RDF store."""
+    return sorted((record for _, record in _selected_triples(graph, sandbox, include_labels)),
+                  key=_canonical)
 
 
 class HydraDBError(RuntimeError):
@@ -260,6 +270,12 @@ def impact_report(records, sandbox, snapshot, resource_uri, *, max_depth=3):
             continue
         dependent, dependency = (r["o"], r["s"]) if predicates[r["p"]] else (r["s"], r["o"])
         incoming.setdefault(dependency, []).append((dependent, r))
+    return _walk_impact(sandbox, snapshot, resource_uri, max_depth,
+                        lambda uri: incoming.get(uri, []))
+
+
+def _walk_impact(sandbox, snapshot, resource_uri, max_depth, incoming):
+    """Keep shortest evidence paths and deterministic tie-breaking for both backends."""
     queue = deque([(resource_uri, [])])
     seen = {resource_uri}
     affected = []
@@ -267,7 +283,7 @@ def impact_report(records, sandbox, snapshot, resource_uri, *, max_depth=3):
         uri, path = queue.popleft()
         if len(path) == max_depth:
             continue
-        for dependent, record in sorted(incoming.get(uri, []), key=_canonical):
+        for dependent, record in sorted(incoming(uri), key=_canonical):
             if dependent in seen:
                 continue
             seen.add(dependent)
@@ -280,13 +296,53 @@ def impact_report(records, sandbox, snapshot, resource_uri, *, max_depth=3):
 
 
 def compare_graphs(before, after, sandbox, *, include_labels=False):
-    """Diff the projection of two RDFLib graphs; no HydraDB involved."""
-    a, b = ({_canonical(r) for r in project(g, sandbox, include_labels=include_labels)}
-            for g in (before, after))
-    return {"added": [json.loads(r) for r in sorted(b-a)],
-            "removed": [json.loads(r) for r in sorted(a-b)]}
+    """Compare two projected RDF snapshots using SPARQL MINUS, without HydraDB."""
+    dataset = Dataset()
+    first, second = URIRef("urn:aepp:snapshot:before"), URIRef("urn:aepp:snapshot:after")
+    for name, graph in ((first, before), (second, after)):
+        context = dataset.graph(name)
+        for triple, _ in _selected_triples(graph, sandbox, include_labels):
+            context.add(triple)
+    query = prepareQuery("""
+        SELECT ?s ?p ?o WHERE {
+            GRAPH ?source { ?s ?p ?o }
+            MINUS { GRAPH ?other { ?s ?p ?o } }
+        }
+    """)
+
+    def difference(source, other):
+        rows = dataset.query(query, initBindings={"source": source, "other": other})
+        return sorted((_record(s, p, o) for s, p, o in rows), key=_canonical)
+
+    return {"added": difference(second, first), "removed": difference(first, second)}
 
 
 def graph_impact(graph, sandbox, resource_uri, *, max_depth=3):
-    """Reverse dependency traversal of one RDFLib graph; no HydraDB involved."""
-    return impact_report(project(graph, sandbox), sandbox, None, resource_uri, max_depth=max_depth)
+    """Use SPARQL for reverse dependency lookups; assemble shortest evidence paths."""
+    if type(max_depth) is not int or not 1 <= max_depth <= 5:
+        raise ValueError("depth must be 1..5")
+    if not isinstance(resource_uri, str) or not resource_uri:
+        raise ValueError("resource URI required")
+    selected = Graph()
+    for triple, _ in _selected_triples(graph, sandbox):
+        selected.add(triple)
+    predicates = dependency_predicates(sandbox)
+    forward = " ".join(URIRef(p).n3() for p, reverse in sorted(predicates.items()) if not reverse)
+    reverse = " ".join(URIRef(p).n3() for p, reverse in sorted(predicates.items()) if reverse)
+    # Only known ontology IRIs are interpolated; user resource IRIs are bound as RDF terms.
+    query = prepareQuery("""
+        SELECT ?s ?p ?o ?dependent WHERE {
+            { VALUES ?p { %s }
+              ?s ?p ?target . BIND(?target AS ?o) BIND(?s AS ?dependent) }
+            UNION
+            { VALUES ?p { %s }
+              ?target ?p ?o . BIND(?target AS ?s) BIND(?o AS ?dependent) }
+            FILTER(isIRI(?s) && isIRI(?o))
+        }
+    """ % (forward, reverse))
+
+    def incoming(uri):
+        rows = selected.query(query, initBindings={"target": URIRef(uri)})
+        return [(str(dependent), _record(s, p, o)) for s, p, o, dependent in rows]
+
+    return _walk_impact(sandbox, None, resource_uri, max_depth, incoming)
