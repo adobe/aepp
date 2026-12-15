@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from rdflib import Graph, URIRef, Literal
+from rdflib import BNode, Dataset, Graph, URIRef, Literal
 from rdflib.namespace import RDF, RDFS
 
 from aepp.hydradb_graph import compare_graphs, graph_impact, project, impact_report, HydraDBGraphStore, HydraDBError, HydraDBClient
@@ -72,6 +72,54 @@ class ProjectionTests(unittest.TestCase):
                          store.impact(first, str(SCHEMA))["affected"])
         self.assertEqual([r["resource_uri"] for r in graph_impact(after, "dev", str(SCHEMA))["affected"]],
                          [str(DATASET)])
+
+    def test_local_comparison_uses_sparql_and_preserves_literal_terms(self):
+        before, after = fixture(), fixture()
+        after.remove((SCHEMA, RDFS.label, None))
+        after.add((SCHEMA, RDFS.label, Literal("Sample", lang="fr")))
+        after.add((SCHEMA, URIRef("urn:unrelated"), Literal("ignored")))
+        after.add((FLOW, URIRef(BASE + "flows/loads"), SCHEMA))
+        with patch.object(Dataset, "query", autospec=True, side_effect=Dataset.query) as query:
+            result = compare_graphs(before, after, "dev", include_labels=True)
+        self.assertEqual(query.call_count, 2)
+        self.assertEqual(len(result["removed"]), 1)
+        self.assertEqual(result["removed"][0]["language"], "en")
+        self.assertEqual(len(result["added"]), 2)
+        self.assertIn("fr", [r["language"] for r in result["added"]])
+        self.assertEqual(compare_graphs(before, before, "dev"), {"added": [], "removed": []})
+        self.assertEqual(len(compare_graphs(Graph(), before, "dev")["added"]), 3)
+
+    def test_sparql_impact_reverse_predicate_cycles_and_depth(self):
+        graph = fixture()
+        audience = URIRef("urn:example:audience")
+        # usedIn is oriented dependency -> dependent for audiences.
+        graph.add((SCHEMA, URIRef(BASE + "audiences/usedIn"), audience))
+        graph.add((SCHEMA, URIRef(BASE + "xdm/implements"), FLOW))
+        graph.add((URIRef("urn:literal"), URIRef(BASE + "xdm/implements"), Literal(str(SCHEMA))))
+        graph.add((URIRef("urn:other-sandbox"), URIRef("https://sandbox/other/xdm/implements"), SCHEMA))
+        with patch.object(Graph, "query", autospec=True, side_effect=Graph.query) as query:
+            local = graph_impact(graph, "dev", str(SCHEMA), max_depth=3)
+        self.assertGreater(query.call_count, 0)
+        expected = impact_report(project(graph, "dev"), "dev", None, str(SCHEMA), max_depth=3)
+        self.assertEqual(local, expected)
+        self.assertEqual({r["resource_uri"] for r in local["affected"]},
+                         {str(DATASET), str(FLOW), str(audience)})
+        self.assertEqual(len(graph_impact(graph, "dev", str(SCHEMA), max_depth=1)["affected"]), 2)
+        self.assertEqual(graph_impact(graph, "dev", "urn:missing")["affected"], [])
+        self.assertEqual(graph_impact(graph, "dev", 'urn:missing> } UNION { ?s ?p ?o }')["affected"], [])
+
+    def test_local_analysis_preserves_projection_limits(self):
+        graph = fixture()
+        graph.add((BNode(), RDF.type, SCHEMA))
+        with self.assertRaises(ValueError):
+            compare_graphs(fixture(), graph, "dev")
+        with self.assertRaises(ValueError):
+            graph_impact(graph, "dev", str(SCHEMA))
+        with patch("aepp.hydradb_graph.MAX_TRIPLES", 2):
+            with self.assertRaises(ValueError):
+                compare_graphs(fixture(), fixture(), "dev")
+            with self.assertRaises(ValueError):
+                graph_impact(fixture(), "dev", str(SCHEMA))
 
     def test_snapshot_replay_and_diff(self):
         client = ScriptedGraph()
