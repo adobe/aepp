@@ -24,9 +24,12 @@ print(graph_impact(after, "dev", "urn:example:schema"))
 
 Both accept a Graph returned by buildGraph as well. `compare_graphs` returns the
 dependency statements added and removed; `graph_impact` returns the resources
-that depend on the given one, with the statements as evidence. The same result
-can be had with SPARQL over the two graphs; these functions only fix the set of
-predicates and their direction.
+that depend on the given one, with the statements as evidence. The comparison uses SPARQL `MINUS` over two in-memory named graphs of selected
+triples. Impact analysis uses SPARQL `SELECT` / `UNION` with bound resource IRIs
+and ontology predicate lists for each dependency lookup; a bounded breadth-first
+walk assembles deterministic shortest evidence paths. Neither function connects
+to HydraDB or changes the input RDF graphs. Keep the Turtle exports (or another
+RDF store) if you need to compare past crawls.
 
 ## What HydraDB adds, and what it costs
 
@@ -63,7 +66,8 @@ writer or a database authorization system. Scope isolation also requires a
 dedicated database namespace and appropriately restricted credentials. No garbage
 collection or deletion is implemented. The example stores statement vertices
 linked to a snapshot root; dependency traversal and diff run client-side over the
-verified bounded projection, not native arbitrary Cypher or SPARQL. Limit: 512
+verified bounded projection, not native arbitrary Cypher or SPARQL. The local
+RDFLib path uses the SPARQL queries described above. Limit: 512
 selected triples per snapshot, depth 1–5. Large field-level crawls may exceed it.
 Potential impact is not a prediction of failure.
 
@@ -100,7 +104,9 @@ production deployment.
 python -m unittest discover -s tests -p test_hydradb_graph.py
 ```
 
-Unit tests use a scripted transport. Four further tests run the same code against
+Local analysis tests exercise native SPARQL, snapshot differences, literal terms,
+reverse predicates, cycles, depth and projection limits. Persistence unit tests
+use a scripted transport. Four further tests run the same code against
 a running HydraDB and are skipped unless the five variables above and
 `HYDRADB_DISPOSABLE=yes` are set:
 
